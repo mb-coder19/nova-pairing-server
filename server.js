@@ -6,7 +6,14 @@
  * uploads only ciphertext -> TV polls, downloads once, decrypts.
  *
  * Privacy by design:
- * - The server never sees plaintext credentials or the encryption key.
+ * - The QR flow never shows the server plaintext credentials or the key.
+ * - Login fallback (/api/proxy, since v4.8): if the TV cannot log in
+ *   directly (CORS, TV-browser identity rejected, MAC cookie cannot be
+ *   set), the TV may ask this server to make that one provider API
+ *   request with a player identity. Credentials then transit this
+ *   server over HTTPS in the request body; they are never stored or
+ *   logged, only IPTV API paths are allowed, and private/reserved
+ *   target addresses are refused (SSRF guard).
  * - Sessions live in memory only, expire after 5 minutes, and are
  *   deleted the moment the TV picks the payload up (one-time).
  * - Request bodies, session ids and tokens are never logged.
@@ -16,6 +23,10 @@
  * Put it behind HTTPS (any host / reverse proxy) before real use. */
 'use strict';
 const http = require('http');
+const https = require('https');
+const dns = require('dns');
+const net = require('net');
+const zlib = require('zlib');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -73,13 +84,13 @@ function send(res, status, body, contentType) {
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-function readBody(req) {
+function readBody(req, maxBody) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY) { reject(new Error('too large')); req.destroy(); return; }
+      if (size > (maxBody || MAX_BODY)) { reject(new Error('too large')); req.destroy(); return; }
       chunks.push(chunk);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -101,12 +112,155 @@ function serveStatic(res, name, type) {
   send(res, 200, staticCache[name], type);
 }
 
+
+/* ---------- login fallback proxy (v4.8) ---------- */
+const PROXY_UAS = {
+  tivimate: 'TiviMate/4.7.0 (Linux; Android 11)',
+  smarters: 'IPTVSmartersPlayer',
+  vlc: 'VLC/3.0.20 LibVLC/3.0.20',
+  mag: 'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 ' +
+    '(KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3',
+};
+const PROXY_PATH_OK =
+  /\/(player_api\.php|portal\.php|load\.php|get\.php|xmltv\.php)$/i;
+const PROXY_MAX_RESPONSE = 64 * 1024 * 1024;
+const proxyHits = new Map();
+function proxyRateLimited(ip) {
+  const now = Date.now();
+  const entry = proxyHits.get(ip) || { count: 0, reset: now + 60 * 1000 };
+  if (now > entry.reset) { entry.count = 0; entry.reset = now + 60 * 1000; }
+  entry.count++;
+  proxyHits.set(ip, entry);
+  if (proxyHits.size > 10000) proxyHits.clear();
+  return entry.count > 60;
+}
+function ipBlocked(ip) {
+  if (process.env.NOVA_PROXY_ALLOW_PRIVATE === '1') return false;
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 0 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 51)) ||
+      (a === 203 && b === 0);
+  }
+  if (net.isIPv6(ip)) {
+    const v = ip.toLowerCase();
+    return v === '::' || v === '::1' || v.startsWith('fe8') ||
+      v.startsWith('fe9') || v.startsWith('fea') || v.startsWith('feb') ||
+      v.startsWith('fc') || v.startsWith('fd') || v.startsWith('ff') ||
+      v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') ||
+      v.startsWith('::ffff:192.168.');
+  }
+  return true;
+}
+function resolveChecked(hostname) {
+  return new Promise((resolve, reject) => {
+    if (net.isIP(hostname)) {
+      if (ipBlocked(hostname)) return reject(new Error('blocked address'));
+      return resolve(hostname);
+    }
+    dns.lookup(hostname, { all: true }, (err, addresses) => {
+      if (err || !addresses || !addresses.length)
+        return reject(new Error('dns'));
+      if (addresses.some((a) => ipBlocked(a.address)))
+        return reject(new Error('blocked address'));
+      resolve(addresses[0].address);
+    });
+  });
+}
+async function proxyFetch(urlString, ua, headers, redirectsLeft) {
+  const url = new URL(urlString);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    throw new Error('bad protocol');
+  if (url.username || url.password) throw new Error('userinfo not allowed');
+  const isPlaylist = /\.(m3u8?|txt)$/i.test(url.pathname) ||
+    /playlist/i.test(url.pathname);
+  if (!PROXY_PATH_OK.test(url.pathname) && !isPlaylist)
+    throw new Error('path not allowed');
+  await resolveChecked(url.hostname);
+  const outHeaders = {
+    'User-Agent': PROXY_UAS[ua] || 'NOVA/4.8 (Samsung TV)',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Encoding': 'gzip, deflate',
+  };
+  for (const name of ['cookie', 'authorization', 'x-user-agent', 'referer']) {
+    const value = headers && headers[name];
+    if (typeof value === 'string' && value.length <= 2048 &&
+        !/[\r\n]/.test(value))
+      outHeaders[name] = value;
+  }
+  if (ua === 'mag' && !outHeaders['x-user-agent'])
+    outHeaders['x-user-agent'] = 'Model: MAG250; Link: WiFi';
+  const lib = url.protocol === 'https:' ? https : http;
+  const result = await new Promise((resolve, reject) => {
+    const req = lib.request(url, {
+      method: 'GET', headers: outHeaders, timeout: 30000,
+      rejectUnauthorized: false, /* panels often use self-signed certs */
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      let stream = res;
+      const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+      if (enc === 'gzip') stream = res.pipe(zlib.createGunzip());
+      else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
+      stream.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > PROXY_MAX_RESPONSE) {
+          req.destroy();
+          reject(new Error('response too large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('end', () => resolve({
+        status: res.statusCode,
+        location: res.headers.location || '',
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+      stream.on('error', reject);
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.on('error', reject);
+    req.end();
+  });
+  if ([301, 302, 303, 307, 308].includes(result.status) &&
+      result.location && redirectsLeft > 0) {
+    const next = new URL(result.location, url).toString();
+    return proxyFetch(next, ua, headers, redirectsLeft - 1);
+  }
+  return result;
+}
+async function handleProxy(req, res, ip) {
+  if (proxyRateLimited(ip))
+    return send(res, 429, { error: 'too many proxy requests' });
+  let data;
+  try { data = JSON.parse(await readBody(req, 64 * 1024) || '{}'); }
+  catch (e) { return send(res, 400, { error: 'invalid json' }); }
+  if (typeof data.url !== 'string' || data.url.length > 8192)
+    return send(res, 400, { error: 'invalid url' });
+  try {
+    const result = await proxyFetch(data.url, data.ua, data.headers || {}, 3);
+    return send(res, 200, { status: result.status, body: result.body });
+  } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (/path not allowed|bad protocol|userinfo|blocked address/.test(msg))
+      return send(res, 400, { error: msg });
+    return send(res, 502, { error: 'provider not reachable via proxy' });
+  }
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   const ip = req.socket.remoteAddress || 'unknown';
   if (rateLimited(ip)) return send(res, 429, { error: 'too many requests' });
   if (req.method === 'OPTIONS') return send(res, 204);
+
+  if (pathname === '/api/proxy' && req.method === 'POST')
+    return handleProxy(req, res, ip);
 
   if (pathname === '/healthz' && req.method === 'GET')
     return send(res, 200, { ok: true, service: 'nova-pairing' });
