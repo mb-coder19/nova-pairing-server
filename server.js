@@ -14,9 +14,9 @@
  *   server over HTTPS in the request body; they are never stored or
  *   logged, only IPTV API paths are allowed, and private/reserved
  *   target addresses are refused (SSRF guard).
- * - Cover fallback (/api/image, since v5.1): a cover the provider
- *   refuses to serve to the TV browser identity is retried through
- *   here (images only, size-capped, SSRF-guarded, never logged).
+ * - Cover proxy (/api/image, proxy-first since v5.6): covers are
+ *   fetched here first with player identity + same-site Referer and
+ *   cached (images only, size-capped, SSRF-guarded, never logged).
  * - Sessions live in memory only, expire after 5 minutes, and are
  *   deleted the moment the TV picks the payload up (one-time).
  * - Request bodies, session ids and tokens are never logged.
@@ -255,12 +255,15 @@ async function handleProxy(req, res, ip) {
   }
 }
 
-/* ---------- cover image fallback proxy (v5.1) ----------
-   Direct <img> loads need no CORS, but some providers 403 the TV
-   browser identity / hotlinking, leaving colour surfaces instead of
-   covers. The TV retries a failed cover once through here with a
-   player identity. Images only, size-capped, SSRF-guarded like
-   /api/proxy, never logged. */
+/* ---------- cover image proxy (v5.6: proxy FIRST) ----------
+   Hussam's TV test: 99% of covers missing because the provider
+   refuses the TV browser identity. The TV now asks here first for
+   every cover. We fetch with a player User-Agent AND a same-site
+   Referer (hotlink protection), retry with MAG/browser identities
+   on 401/403/406/429, decode gzip, sniff the real image type from
+   magic bytes (panels often serve covers as octet-stream/html),
+   and cache in memory (LRU, ~64MB) so repeat covers are instant.
+   Images only, size-capped, SSRF-guarded, never logged. */
 const imageHits = new Map();
 function imageRateLimited(ip) {
   const now = Date.now();
@@ -269,47 +272,108 @@ function imageRateLimited(ip) {
   entry.count++;
   imageHits.set(ip, entry);
   if (imageHits.size > 10000) imageHits.clear();
-  return entry.count > 600;
+  return entry.count > 2000; /* proxy-first: a grid is 60 covers */
 }
-async function imageFetch(urlString, redirectsLeft) {
+const imageCache = new Map(); /* url -> {type, body, at} */
+let imageCacheBytes = 0;
+function imageCacheGet(url) {
+  const hit = imageCache.get(url);
+  if (!hit) return null;
+  if (Date.now() - hit.at > 24 * 60 * 60 * 1000) {
+    imageCacheBytes -= hit.body.length;
+    imageCache.delete(url);
+    return null;
+  }
+  imageCache.delete(url); imageCache.set(url, hit); /* LRU touch */
+  return hit;
+}
+function imageCachePut(url, type, body) {
+  if (body.length > 4 * 1024 * 1024) return;
+  const old = imageCache.get(url);
+  if (old) imageCacheBytes -= old.body.length;
+  imageCache.set(url, { type, body, at: Date.now() });
+  imageCacheBytes += body.length;
+  while (imageCacheBytes > 64 * 1024 * 1024 && imageCache.size) {
+    const firstKey = imageCache.keys().next().value;
+    imageCacheBytes -= imageCache.get(firstKey).body.length;
+    imageCache.delete(firstKey);
+  }
+}
+function sniffImageType(body, declared) {
+  if (body.length > 12) {
+    if (body[0] === 0xff && body[1] === 0xd8) return 'image/jpeg';
+    if (body[0] === 0x89 && body[1] === 0x50) return 'image/png';
+    if (body.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+    if (body.toString('ascii', 0, 4) === 'RIFF' &&
+        body.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+    if (body.toString('ascii', 4, 8) === 'ftyp' &&
+        /avif|avis/.test(body.toString('ascii', 8, 12))) return 'image/avif';
+    if (body[0] === 0x42 && body[1] === 0x4d) return 'image/bmp';
+    const head = body.toString('utf8', 0, Math.min(256, body.length));
+    if (/<svg[\s>]/i.test(head)) return 'image/svg+xml';
+  }
+  return /^image\//i.test(declared || '') ? declared : '';
+}
+const IMAGE_UAS = [
+  () => PROXY_UAS.tivimate,
+  () => PROXY_UAS.mag,
+  () => 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) SamsungBrowser/4.0 TV Safari/537.36',
+];
+async function imageFetchOnce(url, ua) {
+  await resolveChecked(url.hostname);
+  const lib = url.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = lib.request(url, {
+      method: 'GET', timeout: 15000, rejectUnauthorized: false,
+      headers: {
+        'User-Agent': ua,
+        'Accept': 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.5',
+        'Accept-Encoding': 'gzip, deflate',
+        /* Same-site Referer: many cover CDNs hotlink-check it. */
+        'Referer': url.protocol + '//' + url.host + '/',
+      },
+    }, (res) => {
+      const chunks = []; let size = 0;
+      let stream = res;
+      const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+      if (enc === 'gzip') stream = res.pipe(zlib.createGunzip());
+      else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
+      stream.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > 8 * 1024 * 1024) { req.destroy(); reject(new Error('too large')); return; }
+        chunks.push(chunk);
+      });
+      stream.on('end', () => resolve({
+        status: res.statusCode,
+        location: res.headers.location || '',
+        type: String(res.headers['content-type'] || '').split(';')[0].trim(),
+        body: Buffer.concat(chunks),
+      }));
+      stream.on('error', reject);
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.on('error', reject);
+    req.end();
+  });
+}
+async function imageFetch(urlString, redirectsLeft, uaIndex) {
   const url = new URL(urlString);
   if (url.protocol !== 'http:' && url.protocol !== 'https:')
     throw new Error('bad protocol');
   if (url.username || url.password) throw new Error('userinfo not allowed');
   if (/\.(mp4|mkv|ts|avi|mov|m3u8|mpd)$/i.test(url.pathname))
     throw new Error('not an image');
-  await resolveChecked(url.hostname);
-  const lib = url.protocol === 'https:' ? https : http;
-  const result = await new Promise((resolve, reject) => {
-    const req = lib.request(url, {
-      method: 'GET', timeout: 15000, rejectUnauthorized: false,
-      headers: {
-        'User-Agent': PROXY_UAS.tivimate,
-        'Accept': 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.5',
-      },
-    }, (res) => {
-      const chunks = []; let size = 0;
-      res.on('data', (chunk) => {
-        size += chunk.length;
-        if (size > 8 * 1024 * 1024) { req.destroy(); reject(new Error('too large')); return; }
-        chunks.push(chunk);
-      });
-      res.on('end', () => resolve({
-        status: res.statusCode,
-        location: res.headers.location || '',
-        type: String(res.headers['content-type'] || '').split(';')[0].trim(),
-        body: Buffer.concat(chunks),
-      }));
-      res.on('error', reject);
-    });
-    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
-    req.on('error', reject);
-    req.end();
-  });
+  const result = await imageFetchOnce(url,
+    IMAGE_UAS[Math.min(uaIndex || 0, IMAGE_UAS.length - 1)]());
   if ([301, 302, 303, 307, 308].includes(result.status) &&
       result.location && redirectsLeft > 0)
     return imageFetch(new URL(result.location, url).toString(),
-      redirectsLeft - 1);
+      redirectsLeft - 1, uaIndex || 0);
+  /* Identity refused: retry with the next User-Agent. */
+  if ([401, 403, 406, 429].includes(result.status) &&
+      (uaIndex || 0) < IMAGE_UAS.length - 1)
+    return imageFetch(urlString, redirectsLeft, (uaIndex || 0) + 1);
   return result;
 }
 async function handleImage(req, res, ip, url) {
@@ -318,16 +382,28 @@ async function handleImage(req, res, ip, url) {
   const target = url.searchParams.get('url') || '';
   if (!target || target.length > 8192)
     return send(res, 400, { error: 'invalid url' });
+  const cached = imageCacheGet(target);
+  if (cached) {
+    res.writeHead(200, {
+      'Content-Type': cached.type,
+      'Cache-Control': 'public, max-age=604800, immutable',
+      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Nova-Cache': 'hit',
+    });
+    return res.end(cached.body);
+  }
   try {
-    const result = await imageFetch(target, 3);
-    const typeOk = /^image\//i.test(result.type) ||
-      result.type === 'application/octet-stream' || result.type === '';
-    if (result.status < 200 || result.status >= 300 || !typeOk ||
+    const result = await imageFetch(target, 4, 0);
+    const type = sniffImageType(result.body, result.type);
+    if (result.status < 200 || result.status >= 300 || !type ||
         !result.body.length)
       return send(res, 502, { error: 'image not reachable' });
+    imageCachePut(target, type, result.body);
     res.writeHead(200, {
-      'Content-Type': /^image\//i.test(result.type) ? result.type : 'image/jpeg',
-      'Cache-Control': 'public, max-age=86400',
+      'Content-Type': type,
+      'Cache-Control': 'public, max-age=604800, immutable',
       'Access-Control-Allow-Origin': '*',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
