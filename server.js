@@ -341,11 +341,131 @@ async function handleImage(req, res, ip, url) {
   }
 }
 
+/* ---------- stream fallback proxy (v5.4) ----------
+   Last-resort playback route: if the provider refuses the TV
+   identity, AVPlay retries the stream through here with a player
+   identity. Pipes bytes (Range forwarded for VOD seek), follows
+   redirects, rewrites HLS playlists so segments also come through
+   here. SSRF-guarded like the other proxies, never logged.
+   Honest limit: a free-tier host has limited bandwidth, so this
+   can buffer — it is a fallback, direct stays first. */
+const streamHits = new Map();
+function streamRateLimited(ip) {
+  const now = Date.now();
+  const entry = streamHits.get(ip) || { count: 0, reset: now + 60 * 1000 };
+  if (now > entry.reset) { entry.count = 0; entry.reset = now + 60 * 1000; }
+  entry.count++;
+  streamHits.set(ip, entry);
+  if (streamHits.size > 10000) streamHits.clear();
+  return entry.count > 240; /* HLS segments count individually */
+}
+function streamFetch(urlString, range, redirectsLeft, ua) {
+  return new Promise(async (resolve, reject) => {
+    let url;
+    try { url = new URL(urlString); } catch (e) { return reject(new Error('invalid url')); }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:')
+      return reject(new Error('bad protocol'));
+    if (url.username || url.password) return reject(new Error('userinfo not allowed'));
+    try { await resolveChecked(url.hostname); }
+    catch (e) { return reject(e); }
+    const headers = {
+      'User-Agent': PROXY_UAS[ua] || PROXY_UAS.tivimate,
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity',
+    };
+    if (ua === 'mag') headers['X-User-Agent'] = 'Model: MAG250; Link: WiFi';
+    if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
+    const lib = url.protocol === 'https:' ? https : http;
+    const req = lib.request(url, {
+      method: 'GET', headers, timeout: 30000, rejectUnauthorized: false,
+    }, (res) => {
+      const status = res.statusCode;
+      if ([301, 302, 303, 307, 308].includes(status) &&
+          res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        return resolve(streamFetch(next, range, redirectsLeft - 1, ua));
+      }
+      resolve({ status, headers: res.headers, stream: res, finalUrl: url.toString() });
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.on('error', reject);
+    req.end();
+  });
+}
+function rewriteHls(text, baseUrl, selfBase) {
+  const prox = (u) => selfBase + '/api/stream?url=' +
+    encodeURIComponent(new URL(u, baseUrl).toString());
+  return text.split(/\r?\n/).map((line) => {
+    const t = line.trim();
+    if (!t) return line;
+    if (t[0] === '#')
+      return line.replace(/URI="([^"]+)"/g, (m, u) => 'URI="' + prox(u) + '"');
+    return prox(t);
+  }).join('\n');
+}
+async function handleStream(req, res, ip, url) {
+  if (streamRateLimited(ip))
+    return send(res, 429, { error: 'too many stream requests' });
+  const target = url.searchParams.get('url') || '';
+  if (!target || target.length > 8192)
+    return send(res, 400, { error: 'invalid url' });
+  const ua = url.searchParams.get('ua') || 'tivimate';
+  let result;
+  try {
+    result = await streamFetch(target, req.headers.range || '', 4, ua);
+  } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (/bad protocol|userinfo|blocked address|invalid url/.test(msg))
+      return send(res, 400, { error: msg });
+    return send(res, 502, { error: 'stream not reachable via proxy' });
+  }
+  const type = String(result.headers['content-type'] || '');
+  const isHls = /mpegurl/i.test(type) || /\.m3u8($|\?)/i.test(result.finalUrl);
+  if (isHls && result.status >= 200 && result.status < 300) {
+    const chunks = []; let size = 0;
+    result.stream.on('data', (c) => {
+      size += c.length;
+      if (size > 2 * 1024 * 1024) { result.stream.destroy(); }
+      else chunks.push(c);
+    });
+    result.stream.on('end', () => {
+      const proto = req.headers['x-forwarded-proto'] || 'https';
+      const selfBase = proto + '://' + req.headers.host;
+      const body = rewriteHls(Buffer.concat(chunks).toString('utf8'),
+        result.finalUrl, selfBase);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(body);
+    });
+    result.stream.on('error', () => {
+      try { send(res, 502, { error: 'stream interrupted' }); } catch (e) {}
+    });
+    return;
+  }
+  const out = {
+    'Content-Type': type || 'application/octet-stream',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Accept-Ranges': result.headers['accept-ranges'] || 'bytes',
+  };
+  if (result.headers['content-length'])
+    out['Content-Length'] = result.headers['content-length'];
+  if (result.headers['content-range'])
+    out['Content-Range'] = result.headers['content-range'];
+  res.writeHead(result.status, out);
+  result.stream.pipe(res);
+  req.on('close', () => { try { result.stream.destroy(); } catch (e) {} });
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   const ip = req.socket.remoteAddress || 'unknown';
-  if (pathname !== '/api/image' && pathname !== '/api/proxy' && rateLimited(ip))
+  if (pathname !== '/api/image' && pathname !== '/api/proxy' && pathname !== '/api/stream' && rateLimited(ip))
     return send(res, 429, { error: 'too many requests' });
   if (req.method === 'OPTIONS') return send(res, 204);
 
@@ -354,6 +474,9 @@ async function handle(req, res) {
 
   if (pathname === '/api/image' && req.method === 'GET')
     return handleImage(req, res, ip, url);
+
+  if (pathname === '/api/stream' && req.method === 'GET')
+    return handleStream(req, res, ip, url);
 
   if (pathname === '/healthz' && req.method === 'GET')
     return send(res, 200, { ok: true, service: 'nova-pairing' });
