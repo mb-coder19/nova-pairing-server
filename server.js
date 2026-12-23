@@ -14,6 +14,9 @@
  *   server over HTTPS in the request body; they are never stored or
  *   logged, only IPTV API paths are allowed, and private/reserved
  *   target addresses are refused (SSRF guard).
+ * - Cover fallback (/api/image, since v5.1): a cover the provider
+ *   refuses to serve to the TV browser identity is retried through
+ *   here (images only, size-capped, SSRF-guarded, never logged).
  * - Sessions live in memory only, expire after 5 minutes, and are
  *   deleted the moment the TV picks the payload up (one-time).
  * - Request bodies, session ids and tokens are never logged.
@@ -252,15 +255,105 @@ async function handleProxy(req, res, ip) {
   }
 }
 
+/* ---------- cover image fallback proxy (v5.1) ----------
+   Direct <img> loads need no CORS, but some providers 403 the TV
+   browser identity / hotlinking, leaving colour surfaces instead of
+   covers. The TV retries a failed cover once through here with a
+   player identity. Images only, size-capped, SSRF-guarded like
+   /api/proxy, never logged. */
+const imageHits = new Map();
+function imageRateLimited(ip) {
+  const now = Date.now();
+  const entry = imageHits.get(ip) || { count: 0, reset: now + 60 * 1000 };
+  if (now > entry.reset) { entry.count = 0; entry.reset = now + 60 * 1000; }
+  entry.count++;
+  imageHits.set(ip, entry);
+  if (imageHits.size > 10000) imageHits.clear();
+  return entry.count > 600;
+}
+async function imageFetch(urlString, redirectsLeft) {
+  const url = new URL(urlString);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    throw new Error('bad protocol');
+  if (url.username || url.password) throw new Error('userinfo not allowed');
+  if (/\.(mp4|mkv|ts|avi|mov|m3u8|mpd)$/i.test(url.pathname))
+    throw new Error('not an image');
+  await resolveChecked(url.hostname);
+  const lib = url.protocol === 'https:' ? https : http;
+  const result = await new Promise((resolve, reject) => {
+    const req = lib.request(url, {
+      method: 'GET', timeout: 15000, rejectUnauthorized: false,
+      headers: {
+        'User-Agent': PROXY_UAS.tivimate,
+        'Accept': 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.5',
+      },
+    }, (res) => {
+      const chunks = []; let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > 8 * 1024 * 1024) { req.destroy(); reject(new Error('too large')); return; }
+        chunks.push(chunk);
+      });
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        location: res.headers.location || '',
+        type: String(res.headers['content-type'] || '').split(';')[0].trim(),
+        body: Buffer.concat(chunks),
+      }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.on('error', reject);
+    req.end();
+  });
+  if ([301, 302, 303, 307, 308].includes(result.status) &&
+      result.location && redirectsLeft > 0)
+    return imageFetch(new URL(result.location, url).toString(),
+      redirectsLeft - 1);
+  return result;
+}
+async function handleImage(req, res, ip, url) {
+  if (imageRateLimited(ip))
+    return send(res, 429, { error: 'too many image requests' });
+  const target = url.searchParams.get('url') || '';
+  if (!target || target.length > 8192)
+    return send(res, 400, { error: 'invalid url' });
+  try {
+    const result = await imageFetch(target, 3);
+    const typeOk = /^image\//i.test(result.type) ||
+      result.type === 'application/octet-stream' || result.type === '';
+    if (result.status < 200 || result.status >= 300 || !typeOk ||
+        !result.body.length)
+      return send(res, 502, { error: 'image not reachable' });
+    res.writeHead(200, {
+      'Content-Type': /^image\//i.test(result.type) ? result.type : 'image/jpeg',
+      'Cache-Control': 'public, max-age=86400',
+      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    return res.end(result.body);
+  } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (/bad protocol|userinfo|blocked address|not an image/.test(msg))
+      return send(res, 400, { error: msg });
+    return send(res, 502, { error: 'image not reachable' });
+  }
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   const ip = req.socket.remoteAddress || 'unknown';
-  if (rateLimited(ip)) return send(res, 429, { error: 'too many requests' });
+  if (pathname !== '/api/image' && rateLimited(ip))
+    return send(res, 429, { error: 'too many requests' });
   if (req.method === 'OPTIONS') return send(res, 204);
 
   if (pathname === '/api/proxy' && req.method === 'POST')
     return handleProxy(req, res, ip);
+
+  if (pathname === '/api/image' && req.method === 'GET')
+    return handleImage(req, res, ip, url);
 
   if (pathname === '/healthz' && req.method === 'GET')
     return send(res, 200, { ok: true, service: 'nova-pairing' });
