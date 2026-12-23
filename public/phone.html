@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>NOVA</title>
+<link rel="stylesheet" href="/phone.css">
+</head>
+<body>
+<main class="card">
+  <div class="logo" aria-hidden="true">N</div>
+  <p class="kicker" id="kicker">NOVA</p>
+  <h1 id="title">Quelle hinzufügen</h1>
+  <p class="sub" id="sub"></p>
+
+  <form id="form" novalidate>
+    <div id="fields"></div>
+    <p class="hint" id="hint" role="alert"></p>
+    <button class="primary" id="confirm" type="submit">Bestätigen</button>
+    <p class="privacy" id="privacy"></p>
+  </form>
+
+  <div id="done" class="state hidden">
+    <div class="check" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></svg>
+    </div>
+    <h2 id="doneTitle"></h2>
+    <p class="sub" id="doneSub"></p>
+  </div>
+
+  <div id="error" class="state hidden">
+    <h2 id="errorTitle"></h2>
+    <p class="sub" id="errorSub"></p>
+  </div>
+</main>
+<script src="/crypto.js"></script>
+<script src="/phone.js"></script>
+</body>
+</html>

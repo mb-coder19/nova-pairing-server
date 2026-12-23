@@ -1,0 +1,1 @@
+{"description":"Ephemeral QR pairing server for the NOVA TV app (end-to-end encrypted source entry)","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"nova-pairing-server","scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}
