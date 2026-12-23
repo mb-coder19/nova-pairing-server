@@ -135,7 +135,7 @@ function proxyRateLimited(ip) {
   entry.count++;
   proxyHits.set(ip, entry);
   if (proxyHits.size > 10000) proxyHits.clear();
-  return entry.count > 60;
+  return entry.count > 900; /* v5.2: parallel catalogue paging */
 }
 function ipBlocked(ip) {
   if (process.env.NOVA_PROXY_ALLOW_PRIVATE === '1') return false;
@@ -345,7 +345,7 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   const ip = req.socket.remoteAddress || 'unknown';
-  if (pathname !== '/api/image' && rateLimited(ip))
+  if (pathname !== '/api/image' && pathname !== '/api/proxy' && rateLimited(ip))
     return send(res, 429, { error: 'too many requests' });
   if (req.method === 'OPTIONS') return send(res, 204);
 
