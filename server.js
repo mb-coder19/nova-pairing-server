@@ -37,7 +37,7 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT || 8787);
 const SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_BODY = 16 * 1024;
-const TYPES = ['Stalker', 'Xtream', 'M3U', 'Direct link'];
+const TYPES = ['Stalker', 'Xtream', 'M3U', 'Direct link', 'TMDB'];
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 /* id -> { type, tokenHash, expiresAt, payload|null } */
@@ -320,19 +320,23 @@ const IMAGE_UAS = [
   () => 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 ' +
     '(KHTML, like Gecko) SamsungBrowser/4.0 TV Safari/537.36',
 ];
-async function imageFetchOnce(url, ua) {
+async function imageFetchOnce(url, ua, refererMode, jpegOnly) {
   await resolveChecked(url.hostname);
   const lib = url.protocol === 'https:' ? https : http;
+  const headers = {
+    'User-Agent': ua,
+    /* No AVIF first: Samsung TVs may not decode it (v6.6). */
+    'Accept': jpegOnly
+      ? 'image/jpeg,image/png,image/*;q=0.5'
+      : 'image/jpeg,image/png,image/webp,image/gif,image/*;q=0.5',
+    'Accept-Encoding': 'gzip, deflate',
+  };
+  if (refererMode !== 'none')
+    headers.Referer = url.protocol + '//' + url.host + '/';
   return new Promise((resolve, reject) => {
     const req = lib.request(url, {
-      method: 'GET', timeout: 15000, rejectUnauthorized: false,
-      headers: {
-        'User-Agent': ua,
-        'Accept': 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.5',
-        'Accept-Encoding': 'gzip, deflate',
-        /* Same-site Referer: many cover CDNs hotlink-check it. */
-        'Referer': url.protocol + '//' + url.host + '/',
-      },
+      method: 'GET', timeout: 8000, rejectUnauthorized: false,
+      headers,
     }, (res) => {
       const chunks = []; let size = 0;
       let stream = res;
@@ -357,7 +361,7 @@ async function imageFetchOnce(url, ua) {
     req.end();
   });
 }
-async function imageFetch(urlString, redirectsLeft, uaIndex) {
+async function imageFetchAttempt(urlString, redirectsLeft, combo, jpegOnly) {
   const url = new URL(urlString);
   if (url.protocol !== 'http:' && url.protocol !== 'https:')
     throw new Error('bad protocol');
@@ -365,16 +369,102 @@ async function imageFetch(urlString, redirectsLeft, uaIndex) {
   if (/\.(mp4|mkv|ts|avi|mov|m3u8|mpd)$/i.test(url.pathname))
     throw new Error('not an image');
   const result = await imageFetchOnce(url,
-    IMAGE_UAS[Math.min(uaIndex || 0, IMAGE_UAS.length - 1)]());
+    IMAGE_UAS[Math.min(combo.ua, IMAGE_UAS.length - 1)](),
+    combo.referer, jpegOnly);
   if ([301, 302, 303, 307, 308].includes(result.status) &&
       result.location && redirectsLeft > 0)
-    return imageFetch(new URL(result.location, url).toString(),
-      redirectsLeft - 1, uaIndex || 0);
-  /* Identity refused: retry with the next User-Agent. */
-  if ([401, 403, 406, 429].includes(result.status) &&
-      (uaIndex || 0) < IMAGE_UAS.length - 1)
-    return imageFetch(urlString, redirectsLeft, (uaIndex || 0) + 1);
+    return imageFetchAttempt(new URL(result.location, url).toString(),
+      redirectsLeft - 1, combo, jpegOnly);
   return result;
+}
+const IMAGE_COMBOS = [
+  { ua: 0, referer: 'site' },
+  { ua: 1, referer: 'site' },
+  { ua: 2, referer: 'site' },
+  { ua: 0, referer: 'none' },
+  { ua: 2, referer: 'none' },
+];
+async function imageFetch(urlString, jpegOnly) {
+  let lastResult = null, lastError = null;
+  for (const combo of IMAGE_COMBOS) {
+    try {
+      const result = await imageFetchAttempt(urlString, 4, combo, jpegOnly);
+      if (result.status >= 200 && result.status < 300 &&
+          result.body.length)
+        return result;
+      lastResult = result;
+      /* Only identity/referer refusals are worth another combo. */
+      if (![400, 401, 403, 404, 406, 429, 451, 500, 502, 503]
+          .includes(result.status))
+        return result;
+    } catch (e) {
+      lastError = e;
+      if (/bad protocol|userinfo|blocked address|not an image/
+          .test(String(e && e.message)))
+        throw e;
+      break; /* network error: try alternate scheme below */
+    }
+  }
+  if (lastError) {
+    /* http<->https retry: many cover hosts answer on one scheme only. */
+    try {
+      const alt = new URL(urlString);
+      alt.protocol = alt.protocol === 'https:' ? 'http:' : 'https:';
+      const result = await imageFetchAttempt(alt.toString(), 4,
+        IMAGE_COMBOS[0], jpegOnly);
+      if (result.status >= 200 && result.status < 300 && result.body.length)
+        return result;
+      lastResult = result;
+    } catch (e) { /* keep original error */ }
+    if (!lastResult) throw lastError;
+  }
+  return lastResult;
+}
+/* v6.6: identical cover URLs coalesce into one fetch, at most 6
+   fetches run at once, hard failures are negative-cached briefly so
+   a dead cover host cannot stampede the free-tier server. */
+const imageInflight = new Map();
+const imageNegative = new Map();
+let imageActive = 0;
+const imageWaiters = [];
+function imageSemaphore(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      imageActive++;
+      fn().then(resolve, reject).finally(() => {
+        imageActive--;
+        const next = imageWaiters.shift();
+        if (next) next();
+      });
+    };
+    if (imageActive < 6) run();
+    else imageWaiters.push(run);
+  });
+}
+function fetchImageCoalesced(target) {
+  if (imageInflight.has(target)) return imageInflight.get(target);
+  const job = imageSemaphore(async () => {
+    let result = await imageFetch(target, false);
+    let type = result ? sniffImageType(result.body, result.type) : '';
+    if (type === 'image/avif') {
+      /* TV may not decode AVIF: ask again for JPEG/PNG only. */
+      const retry = await imageFetch(target, true).catch(() => null);
+      const retryType = retry
+        ? sniffImageType(retry.body, retry.type) : '';
+      if (retry && retryType && retryType !== 'image/avif') {
+        result = retry; type = retryType;
+      } else {
+        return { ok: false };
+      }
+    }
+    if (!result || result.status < 200 || result.status >= 300 ||
+        !type || !result.body.length)
+      return { ok: false };
+    imageCachePut(target, type, result.body);
+    return { ok: true, type, body: result.body };
+  }).finally(() => { imageInflight.delete(target); });
+  imageInflight.set(target, job);
+  return job;
 }
 async function handleImage(req, res, ip, url) {
   if (imageRateLimited(ip))
@@ -394,15 +484,19 @@ async function handleImage(req, res, ip, url) {
     });
     return res.end(cached.body);
   }
+  const failedAt = imageNegative.get(target);
+  if (failedAt && Date.now() - failedAt < 60 * 1000)
+    return send(res, 502, { error: 'image not reachable' });
+  if (failedAt) imageNegative.delete(target);
   try {
-    const result = await imageFetch(target, 4, 0);
-    const type = sniffImageType(result.body, result.type);
-    if (result.status < 200 || result.status >= 300 || !type ||
-        !result.body.length)
+    const result = await fetchImageCoalesced(target);
+    if (!result.ok) {
+      if (imageNegative.size > 2000) imageNegative.clear();
+      imageNegative.set(target, Date.now());
       return send(res, 502, { error: 'image not reachable' });
-    imageCachePut(target, type, result.body);
+    }
     res.writeHead(200, {
-      'Content-Type': type,
+      'Content-Type': result.type,
       'Cache-Control': 'public, max-age=604800, immutable',
       'Access-Control-Allow-Origin': '*',
       'X-Content-Type-Options': 'nosniff',
@@ -413,6 +507,8 @@ async function handleImage(req, res, ip, url) {
     const msg = String((e && e.message) || '');
     if (/bad protocol|userinfo|blocked address|not an image/.test(msg))
       return send(res, 400, { error: msg });
+    if (imageNegative.size > 2000) imageNegative.clear();
+    imageNegative.set(target, Date.now());
     return send(res, 502, { error: 'image not reachable' });
   }
 }
