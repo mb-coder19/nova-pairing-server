@@ -16,30 +16,31 @@ body {
 .card {
   width: 100%;
   max-width: 430px;
-  background: rgba(22, 22, 24, .92);
+  background: linear-gradient(165deg, rgba(34,34,40,.96), rgba(18,18,23,.97));
   border: 1px solid rgba(255, 255, 255, .09);
   border-radius: 28px;
   padding: 30px 24px 24px;
-  box-shadow: 0 24px 70px rgba(0, 0, 0, .65);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 24px 70px rgba(0, 0, 0, .62);
 }
 .logo {
   width: 58px; height: 58px;
   border-radius: 17px;
-  background: linear-gradient(145deg, #2b6cff, #7a3cff);
+  background: rgba(255,255,255,.07);
+  border: 1px solid rgba(255,255,255,.12);
   display: flex; align-items: center; justify-content: center;
   font-size: 31px; font-weight: 800; letter-spacing: .02em;
   margin-bottom: 20px;
 }
 .kicker {
   font-size: 12px; font-weight: 700;
-  letter-spacing: .22em; text-transform: uppercase;
-  color: rgba(255, 255, 255, .45);
+  letter-spacing: .09em; text-transform: uppercase;
+  color: rgba(255, 255, 255, .52);
   margin-bottom: 6px;
 }
-h1 { font-size: 27px; font-weight: 750; letter-spacing: -.01em; }
+h1 { font-size: 27px; font-weight: 800; letter-spacing: -.01em; }
 h2 { font-size: 22px; font-weight: 750; }
 .sub {
-  color: rgba(255, 255, 255, .58);
+  color: rgba(255, 255, 255, .62);
   font-size: 15px; line-height: 1.45;
   margin-top: 8px;
 }
@@ -47,16 +48,16 @@ h2 { font-size: 22px; font-weight: 750; }
 .field label {
   display: block;
   font-size: 11px; font-weight: 700;
-  letter-spacing: .16em; text-transform: uppercase;
-  color: rgba(255, 255, 255, .45);
+  letter-spacing: .09em; text-transform: uppercase;
+  color: rgba(255, 255, 255, .52);
   margin: 0 4px 7px;
 }
 .field input {
   width: 100%;
   appearance: none;
-  background: rgba(255, 255, 255, .07);
-  border: 1px solid rgba(255, 255, 255, .10);
-  border-radius: 15px;
+  background: rgba(255, 255, 255, .075);
+  border: 1px solid rgba(255, 255, 255, .09);
+  border-radius: 16px; min-height: 54px;
   color: #fff;
   font-size: 16px; /* >=16px stops iOS zoom on focus */
   padding: 14px 15px;
@@ -65,20 +66,21 @@ h2 { font-size: 22px; font-weight: 750; }
 }
 .field input::placeholder { color: rgba(255, 255, 255, .30); }
 .field input:focus {
-  border-color: rgba(255, 255, 255, .55);
-  background: rgba(255, 255, 255, .10);
+  border-color: rgba(255, 255, 255, .32);
+  background: rgba(255, 255, 255, .11);
+  box-shadow: 0 0 0 2px rgba(255,255,255,.14);
 }
 .hint {
   min-height: 20px;
-  color: #ff9d8a;
+  color: #ffb4a8;
   font-size: 14px;
   margin-top: 12px;
 }
 .primary {
   width: 100%;
   appearance: none; border: 0; cursor: pointer;
-  background: #fff; color: #000;
-  font-size: 16px; font-weight: 750;
+  background: #fff; color: #111;
+  font-size: 16px; font-weight: 750; min-height: 54px;
   border-radius: 999px;
   padding: 15px 20px;
   margin-top: 6px;
@@ -97,7 +99,7 @@ h2 { font-size: 22px; font-weight: 750; }
 .check {
   width: 72px; height: 72px; margin: 0 auto 18px;
   border-radius: 50%;
-  background: #fff; color: #000;
+  background: #fff; color: #111;
   display: flex; align-items: center; justify-content: center;
 }
 .check svg {

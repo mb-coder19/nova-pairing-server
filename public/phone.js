@@ -19,7 +19,10 @@
     url: 'Bitte eine gültige Adresse eingeben.',
     labels: { name: 'Name (optional)', url: 'Adresse', portal: 'Portal-URL',
       server: 'Server-URL', playlist: 'Playlist-URL', stream: 'Stream-URL',
-      mac: 'MAC-Adresse', username: 'Benutzername', password: 'Passwort' },
+      mac: 'MAC-Adresse', username: 'Benutzername', password: 'Passwort',
+      tmdbKey: 'TMDB-API-Schlüssel oder Lesezugriffs-Token' },
+    tmdbSub: 'Optional: TMDB ergänzt nur Cover und Infos, keine Streams. Trage deinen Schlüssel ein und bestätige — er wird verschlüsselt an deinen Fernseher übergeben.',
+    tmdbDone: 'Schau auf deinen Fernseher — TMDB wird geprüft.',
   } : {
     title: function (t) { return 'Add ' + t; },
     sub: 'Enter your details and confirm. Your TV takes over automatically.',
@@ -35,7 +38,10 @@
     url: 'Please enter a valid address.',
     labels: { name: 'Name (optional)', url: 'Address', portal: 'Portal URL',
       server: 'Server URL', playlist: 'Playlist URL', stream: 'Stream URL',
-      mac: 'MAC address', username: 'Username', password: 'Password' },
+      mac: 'MAC address', username: 'Username', password: 'Password',
+      tmdbKey: 'TMDB API key or read access token' },
+    tmdbSub: 'Optional: TMDB only adds covers and info, no streams. Enter your key and confirm — it is sent encrypted to your TV.',
+    tmdbDone: 'Look at your TV — TMDB is being checked.',
   };
   document.documentElement.lang = de ? 'de' : 'en';
 
@@ -58,6 +64,9 @@
     'Direct link': [
       ['url', 'stream', 'https://example.com/stream.m3u8', 'url'],
       ['name', 'name', 'Direct stream', 'text'],
+    ],
+    'TMDB': [
+      ['key', 'tmdbKey', 'TMDB API key', 'password'],
     ],
   };
 
@@ -87,7 +96,7 @@
 
   $('kicker').textContent = 'NOVA · ' + type;
   $('title').textContent = T.title(type);
-  $('sub').textContent = T.sub;
+  $('sub').textContent = type === 'TMDB' ? T.tmdbSub : T.sub;
   $('confirm').textContent = T.confirm;
   $('privacy').textContent = T.privacy;
 
@@ -134,7 +143,8 @@
       inputs.mac.focus();
       return;
     }
-    if (!/^(https?:\/\/)?[^\s]+\.[^\s]+/i.test(values.url)) {
+    if (values.url !== undefined &&
+        !/^(https?:\/\/)?[^\s]+\.[^\s]+/i.test(values.url)) {
       hint.textContent = T.url;
       inputs.url.focus();
       return;
@@ -154,7 +164,7 @@
       if (res.status === 204) {
         $('form').classList.add('hidden');
         $('doneTitle').textContent = T.doneTitle;
-        $('doneSub').textContent = T.doneSub;
+        $('doneSub').textContent = type === 'TMDB' ? T.tmdbDone : T.doneSub;
         $('done').classList.remove('hidden');
         return;
       }
